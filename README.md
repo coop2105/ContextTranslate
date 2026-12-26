@@ -17,6 +17,3 @@
 
 ## Quyền riêng tư
 Ứng dụng không có máy chủ riêng, không yêu cầu đăng nhập và không thu thập dữ liệu cá nhân. Ảnh chụp màn hình chỉ xử lý tạm trên RAM để nhận diện chữ (OCR) và không lưu vào bộ nhớ máy. Khi dùng chế độ Dịch AI, chỉ đoạn văn bản đã quét được gửi tới nhà cung cấp AI bằng chính API key của bạn.
-
-## Bản quyền
-© 2026 coop2105. All rights reserved. Mã nguồn chỉ để tham khảo, không được phép sao chép, chỉnh sửa hoặc phát hành lại khi chưa có sự đồng ý của tác giả.
