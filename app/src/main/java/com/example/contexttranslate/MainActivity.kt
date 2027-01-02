@@ -3,8 +3,11 @@ package com.example.contexttranslate
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -13,6 +16,7 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.Editable
@@ -29,9 +33,12 @@ import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import java.io.File
 
 class MainActivity : AppCompatActivity() {
@@ -128,6 +135,23 @@ class MainActivity : AppCompatActivity() {
     private var isKeyVisible = false
     private var pendingAnkiTsv: String = ""
 
+    private var pendingApkFile: File? = null
+    private var currentDownloadId: Long = -1L
+
+    private val downloadReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val id = intent?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) ?: -1L
+            if (id == currentDownloadId && id != -1L) {
+                val apkFile = pendingApkFile
+                if (apkFile != null && apkFile.exists()) {
+                    installApk(apkFile)
+                } else {
+                    Toast.makeText(this@MainActivity, "Tải APK thất bại", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     private var isLoadingUi = false
     private var isUpdatingFontSpinner = false
     private var isUpdatingGlossarySpinner = false
@@ -218,6 +242,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         loadSavedInputs()
+
+        val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(downloadReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(downloadReceiver, filter)
+        }
+
+        checkForUpdates(showUpToDateMessage = false)
     }
 
     override fun onResume() {
@@ -238,6 +272,14 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         ScreenTranslateService.onRunningStateChanged = null
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try {
+            unregisterReceiver(downloadReceiver)
+        } catch (_: Exception) {
+        }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -810,6 +852,38 @@ class MainActivity : AppCompatActivity() {
         })
         privacySection.addView(privacyRow)
         listRoot.addView(privacySection)
+        listRoot.addView(makeDivider())
+
+        // ===== 9. CẬP NHẬT ỨNG DỤNG =====
+        val updateSection = makeSection()
+        updateSection.addView(makeSectionHeader("CẬP NHẬT ỨNG DỤNG"))
+
+        val currentVer = getCurrentAppVersion()
+        val updateRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(4))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { checkForUpdates(showUpToDateMessage = true) }
+        }
+        updateRow.addView(
+            TextView(this).apply {
+                text = "Phiên bản hiện tại: v$currentVer"
+                setTextColor(COLOR_MUTED)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        updateRow.addView(TextView(this).apply {
+            text = "Kiểm tra ›"
+            setTextColor(COLOR_COBALT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), 0, dp(2), 0)
+        })
+        updateSection.addView(updateRow)
+        listRoot.addView(updateSection)
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(COLOR_WHITE)
@@ -1986,5 +2060,110 @@ class MainActivity : AppCompatActivity() {
             if (cursor.moveToFirst() && nameIdx >= 0) return cursor.getString(nameIdx)
         }
         return uri.lastPathSegment
+    }
+
+    private fun getCurrentAppVersion(): String {
+        return try {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            info.versionName?.trimStart('v', 'V').orEmpty().ifBlank { "1.0.0" }
+        } catch (_: Exception) {
+            "1.0.0"
+        }
+    }
+
+    private fun checkForUpdates(showUpToDateMessage: Boolean) {
+        val currentVer = getCurrentAppVersion()
+        if (showUpToDateMessage) {
+            Toast.makeText(this, "Đang kiểm tra bản cập nhật...", Toast.LENGTH_SHORT).show()
+        }
+
+        lifecycleScope.launch {
+            val result = UpdateChecker.checkLatestRelease(currentVer)
+            result.onSuccess { info ->
+                if (info != null) {
+                    val msg = buildString {
+                        append("Đã có phiên bản mới: ${info.tagName} (hiện tại: v$currentVer).")
+                        if (info.notes.isNotBlank()) {
+                            append("\n\nThay đổi:\n")
+                            append(info.notes)
+                        }
+                        append("\n\nTải và cài đặt bản cập nhật ngay?")
+                    }
+                    showLightDialog(
+                        title = "Cập nhật ContextTranslate",
+                        message = msg,
+                        negativeText = "Để sau",
+                        positiveText = "Tải ngay",
+                        onPositive = {
+                            downloadAndInstallApk(info.downloadUrl, info.tagName)
+                        }
+                    )
+                } else if (showUpToDateMessage) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Bạn đang dùng phiên bản mới nhất (v$currentVer)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }.onFailure { err ->
+                if (showUpToDateMessage) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Không kiểm tra được cập nhật: ${err.message}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun downloadAndInstallApk(apkUrl: String, tagName: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(this, "Hãy bật quyền cho phép cài ứng dụng cập nhật", Toast.LENGTH_LONG).show()
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                )
+            )
+            return
+        }
+
+        val fileName = "ContextTranslate_${tagName}.apk"
+        val destFile = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), fileName)
+        if (destFile.exists()) destFile.delete()
+        pendingApkFile = destFile
+
+        val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val request = DownloadManager.Request(Uri.parse(apkUrl))
+            .setTitle("Đang tải ContextTranslate $tagName")
+            .setDescription("Bản cập nhật đang được tải xuống...")
+            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            .setDestinationUri(Uri.fromFile(destFile))
+            .setMimeType("application/vnd.android.package-archive")
+
+        currentDownloadId = dm.enqueue(request)
+        Toast.makeText(this, "Đang tải bản cập nhật $tagName...", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun installApk(apkFile: File) {
+        val uri = FileProvider.getUriForFile(
+            this,
+            "$packageName.fileprovider",
+            apkFile
+        )
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
     }
 }

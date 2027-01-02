@@ -13,3 +13,7 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+*.exe
+*.dll
+unins000.dat
